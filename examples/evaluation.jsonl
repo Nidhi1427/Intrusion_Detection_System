@@ -1,0 +1,3 @@
+{"case_id":"1","category":"brute force","malicious":true,"alert":true,"latency_seconds":40}
+{"case_id":"2","category":"normal","malicious":false,"alert":false}
+{"case_id":"3","category":"scan","malicious":true,"alert":false}

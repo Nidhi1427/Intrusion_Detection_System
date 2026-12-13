@@ -1,0 +1,11 @@
+authentication:
+  threshold: 5
+  window_seconds: 300
+scanning:
+  unique_ports: 10
+  window_seconds: 60
+traffic:
+  window_seconds: 60
+  baseline_windows: 5
+  multiplier: 3.0
+  min_connections: 10
