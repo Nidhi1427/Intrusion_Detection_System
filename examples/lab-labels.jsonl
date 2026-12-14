@@ -1,0 +1,2 @@
+{"case_id":"normal-host-2026-01-01T00:00Z","category":"normal","malicious":false,"alert":false}
+{"case_id":"scan-host-2026-01-01T00:00Z","category":"scan","malicious":true,"alert":true,"latency_seconds":9}

@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 import sqlite3
 from contextlib import closing
 
-from src.pipeline import detect, normalize, save_alerts
+from src.pipeline import detect, normalize, save_alerts, update_alert
 from src.evaluation import evaluate
 
 RULES = {"authentication": {"threshold": 5, "window_seconds": 300},
@@ -40,3 +40,22 @@ def test_metrics_and_undefined_values():
     assert result["false_positive_rate"] == 1
     assert result["detection_rate_by_category"]["scan"] == 0.5
     assert evaluate([])["precision"] is None
+
+
+def test_review_survives_replay(tmp_path):
+    event = normalize({"timestamp": START.isoformat(), "src_ip": "a", "dest_ip": "b", "event_type": "alert", "alert": {"signature": "Test", "severity": 2}}, "suricata")
+    alerts = detect([event], RULES)
+    path = tmp_path / "review.db"
+    save_alerts(path, alerts)
+    update_alert(path, alerts[0]["alert_id"], "INVESTIGATING", "Check host")
+    save_alerts(path, alerts)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT status FROM alerts").fetchone()[0] == "INVESTIGATING"
+        assert db.execute("SELECT notes FROM reviews").fetchone()[0] == "Check host"
+
+
+def test_packet_and_byte_spikes():
+    def event(second, volume):
+        return normalize({"ts": (START + timedelta(seconds=second)).timestamp(), "id.orig_h": "a", "id.resp_h": "b", "id.resp_p": 80, "orig_pkts": volume, "orig_ip_bytes": volume * 100}, "zeek")
+    alerts = detect([event(1, 1), event(61, 1), event(121, 5)], RULES)
+    assert {a["rule_name"] for a in alerts} == {"Packets Volume Spike", "Bytes Volume Spike"}

@@ -38,7 +38,9 @@ def normalize(record, source):
     elif source == "zeek":
         event = dict(timestamp=record["ts"], source_ip=record.get("id.orig_h"),
                      destination_ip=record.get("id.resp_h"), destination_port=record.get("id.resp_p"),
-                     kind="connection", details={"state": record.get("conn_state")})
+                     kind="connection", details={"state": record.get("conn_state"),
+                     "packets": sum(record.get(k, 0) or 0 for k in ("orig_pkts", "resp_pkts")),
+                     "bytes": sum(record.get(k, 0) or 0 for k in ("orig_ip_bytes", "resp_ip_bytes"))})
     elif source == "auth":
         event = dict(timestamp=record["timestamp"], source_ip=record.get("source_ip"),
                      destination_ip=record.get("destination_ip"), destination_port=record.get("destination_port"),
@@ -62,7 +64,7 @@ def make_alert(event, rule, category, severity, description, source="Python Dete
 def detect(events, rules):
     """Apply time-window rules. Input is sorted here to support offline replay."""
     failures, scans = defaultdict(deque), defaultdict(deque)
-    buckets = defaultdict(lambda: defaultdict(int))
+    buckets = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
     alerts = []
     auth, scan, traffic = rules["authentication"], rules["scanning"], rules["traffic"]
     for event in sorted(events, key=lambda item: item["timestamp"]):
@@ -92,18 +94,25 @@ def detect(events, rules):
             count = len({p for _, p in queue})
             if before < scan["unique_ports"] <= count:
                 alerts.append(make_alert(event, "Port Scan Indicator", "Network Scanning", "MEDIUM", f"Connections to {count} distinct ports within {scan['window_seconds']} seconds"))
-            buckets[src][int(now // traffic["window_seconds"])] += 1
+            bucket = buckets[src][int(now // traffic["window_seconds"])]
+            bucket["connections"] += 1
+            for metric in ("packets", "bytes"):
+                bucket[metric] += event["details"].get(metric, 0)
     # Compare each occupied window against the preceding fixed number of windows,
     # including empty windows; require a nonzero baseline and minimum volume.
     for src, series in buckets.items():
-        for bucket, count in sorted(series.items()):
+        for bucket, values in sorted(series.items()):
             n = traffic["baseline_windows"]
             if bucket - min(series) < n:
                 continue
-            baseline = sum(series.get(i, 0) for i in range(bucket - n, bucket)) / n
-            if baseline > 0 and count >= traffic["min_connections"] and count >= baseline * traffic["multiplier"]:
+            for metric in ("connections", "packets", "bytes"):
+                count = values[metric]
+                baseline = sum(series.get(i, {}).get(metric, 0) for i in range(bucket - n, bucket)) / n
+                minimum = traffic.get("min_" + metric, 10 if metric == "connections" else 1)
+                if not (baseline > 0 and count >= minimum and count >= baseline * traffic["multiplier"]):
+                    continue
                 event = dict(timestamp=datetime.fromtimestamp((bucket + 1) * traffic["window_seconds"], timezone.utc), source_ip=src, destination_ip=None, destination_port=None)
-                alerts.append(make_alert(event, "Connection Volume Spike", "Traffic Anomaly", "HIGH", f"{count} connections versus baseline {baseline:.2f} per window"))
+                alerts.append(make_alert(event, f"{metric.title()} Volume Spike", "Traffic Anomaly", "HIGH", f"{count} {metric} versus baseline {baseline:.2f} per window"))
     return alerts
 
 
@@ -115,6 +124,17 @@ def save_alerts(path, alerts):
             destination_port INTEGER, description TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL)""")
         columns = ("alert_id", "timestamp", "rule_name", "category", "severity", "source_ip", "destination_ip", "destination_port", "description", "source", "status")
         db.executemany(f"INSERT OR IGNORE INTO alerts ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})", [tuple(a.get(k) for k in columns) for a in alerts])
+
+
+def update_alert(path, alert_id, status, notes):
+    if status not in {"NEW", "INVESTIGATING", "RESOLVED", "FALSE POSITIVE"}:
+        raise ValueError("invalid status")
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS reviews (alert_id TEXT PRIMARY KEY, notes TEXT NOT NULL)")
+        cursor = db.execute("UPDATE alerts SET status = ? WHERE alert_id = ?", (status, alert_id))
+        if cursor.rowcount != 1:
+            raise ValueError("alert not found")
+        db.execute("INSERT INTO reviews VALUES (?, ?) ON CONFLICT(alert_id) DO UPDATE SET notes=excluded.notes", (alert_id, notes))
 
 
 def load_events(sources):
